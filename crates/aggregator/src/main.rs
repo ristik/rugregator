@@ -269,6 +269,7 @@ async fn main() -> anyhow::Result<()> {
             ..Default::default()
         },
     );
+    let mut shutdown_failed = false;
     tokio::select! {
         _ = server.wait() => {
             warn!("HTTP accept loop ended");
@@ -277,11 +278,11 @@ async fn main() -> anyhow::Result<()> {
             info!("received SIGINT, initiating graceful shutdown");
         }
         _ = shutdown_notify.notified() => {
+            shutdown_failed = true;
             warn!("round manager requested shutdown, draining");
         }
     }
     let mut rm_handle = rm_handle;
-    let mut shutdown_failed = false;
     match uni_aggregator::lifecycle::shutdown(
         server,
         &state,
