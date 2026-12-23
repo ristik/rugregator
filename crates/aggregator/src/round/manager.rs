@@ -689,6 +689,10 @@ impl<S: SmtStore> RoundManager<S> {
         let Some(pending) = wal.load_pending_round()? else {
             return Ok(());
         };
+        // Status queries can arrive while we wait for the root's certificate.
+        for record in &pending.inserted {
+            self.state.mark_pending_state_id(&record.state_id);
+        }
 
         let current_block = self.state.current_block_number().await;
         anyhow::ensure!(
@@ -726,7 +730,7 @@ impl<S: SmtStore> RoundManager<S> {
             } else {
                 anyhow::ensure!(
                     root == self.current_root,
-                    "WAL block {}: certified root {:?} differs from local tree {:?}; synchronize the tree before resuming",
+                    "WAL block {}: certified root {:?} differs from local tree {:?}. Restore a database matching the certified root. The node cannot synchronize the tree itself.",
                     pending.block_number, root.map(hex::encode), self.current_root.map(hex::encode)
                 );
                 anyhow::ensure!(
@@ -749,9 +753,6 @@ impl<S: SmtStore> RoundManager<S> {
             count = pending.inserted.len(),
             "WAL: recovering in-flight round from previous run"
         );
-        for record in &pending.inserted {
-            self.state.mark_pending_state_id(&record.state_id);
-        }
 
         // Reconstruct SMT pairs.  If the SMT was already committed before the crash
         // these insertions will all be no-ops (DuplicateLeaf), leaving the root intact.
@@ -822,9 +823,9 @@ impl<S: SmtStore> RoundManager<S> {
         for r in pending.inserted {
             let state_id_hex = hex::encode(&r.state_id);
             if self.state.has_record(&state_id_hex) {
+                self.state.resolve_state_id_hex(&state_id_hex);
                 continue;
             }
-            self.state.mark_pending_state_id(&r.state_id);
             self.pending.push(ValidatedRequest {
                 state_id: r.state_id,
                 state_id_hex,
@@ -2170,6 +2171,7 @@ mod tests {
     #[async_trait]
     impl BftCommitter for StrictRoot {
         async fn latest_certificate(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            tokio::task::yield_now().await;
             Ok(Some(self.head.clone()))
         }
         fn reference_time(&self) -> u64 {
@@ -2293,6 +2295,31 @@ mod tests {
             drop((manager, wal));
             close_db(db).await;
         }
+    }
+
+    #[tokio::test]
+    async fn logged_request_is_pending_while_recovery_waits_for_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = 1_755_000_000;
+        let (mut m, wal, db) = open_manager(&dir, Arc::new(stub_at(at))).await;
+        m.pending.push(request_with_deadline(at + 1));
+        m.start_round().await;
+        drop((m, wal, db));
+
+        let (mut m, _, _) = open_manager(&dir, Arc::new(root_at(at + 1, None, at))).await;
+        let state = m.state.clone();
+        let id = [0x11; 32];
+        let recovery = m.recover_pending_round();
+        tokio::pin!(recovery);
+        // StrictRoot yields before returning the certificate.
+        assert!(futures::poll!(&mut recovery).is_pending());
+        assert_eq!(state.proof_status_hint(&id), "pending");
+        assert!(matches!(
+            state.get_inclusion_proof(&id).await.unwrap(),
+            crate::storage::InclusionProofLookup::Pending
+        ));
+        recovery.await.unwrap();
+        assert_eq!(state.proof_status_hint(&id), "expired");
     }
 
     #[tokio::test]
