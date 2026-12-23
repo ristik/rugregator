@@ -381,6 +381,8 @@ pub struct RoundManager<S: SmtStore> {
     /// Test hook: the next n pins fail transiently.
     #[cfg(test)]
     fail_pins: std::sync::atomic::AtomicU32,
+    #[cfg(test)]
+    fail_proof_read: bool,
 }
 
 impl RoundManager<smt_store::MemSmt> {
@@ -448,6 +450,8 @@ impl<S: SmtStore> RoundManager<S> {
             republish_failures: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             fail_pins: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            fail_proof_read: false,
         }
     }
 
@@ -471,9 +475,17 @@ impl<S: SmtStore> RoundManager<S> {
 
     /// Run the round manager event loop.
     pub async fn run(mut self) {
+        if let Err(e) = self.run_rounds().await {
+            error!(err = %e, "round storage or recovery failed, stopping with WAL intact");
+            // Leave a permit even if the server is still starting up.
+            self.shutdown_notify.notify_one();
+        }
+    }
+
+    async fn run_rounds(&mut self) -> anyhow::Result<()> {
         self.publish_reference_time();
         // On startup, replay any round that was in-flight when the process last crashed.
-        self.recover_pending_round().await;
+        self.recover_pending_round().await?;
         self.publish_reference_time();
         self.publish_current_certified_snapshot().await;
         self.state.notify_waiters();
@@ -490,7 +502,7 @@ impl<S: SmtStore> RoundManager<S> {
                     self.handle_new_request(req).await;
                 }
                 Some(uc_result) = self.uc_rx.recv() => {
-                    self.on_uc_result(uc_result).await;
+                    self.on_uc_result(uc_result).await?;
                 }
                 Some(proof_result) = self.proof_rx.recv() => {
                     self.on_proving_complete(proof_result).await;
@@ -536,6 +548,7 @@ impl<S: SmtStore> RoundManager<S> {
             Ok(()) => info!("SMT shutdown persist completed"),
             Err(e) => error!(err = %e, "SMT shutdown persist failed"),
         }
+        Ok(())
     }
 
     fn publish_reference_time(&self) {
@@ -665,21 +678,14 @@ impl<S: SmtStore> RoundManager<S> {
     ///
     /// Recovery strategy:
     /// - Re-insert the same batch into the SMT (idempotent if already committed).
-    /// - Re-submit to BFT Core using the stored block number, roots, and proof.
+    /// - Reuse the saved certificate, or resubmit if none was received yet.
     /// - The normal `on_uc_result` path then commits and clears the WAL.
-    async fn recover_pending_round(&mut self) {
-        let wal = match &self.wal {
-            Some(w) => Arc::clone(w),
-            None => return,
+    async fn recover_pending_round(&mut self) -> anyhow::Result<()> {
+        let Some(wal) = &self.wal else {
+            return Ok(());
         };
-
-        let pending = match wal.load_pending_round() {
-            Ok(Some(p)) => p,
-            Ok(None) => return,
-            Err(e) => {
-                error!(err = %e, "WAL: failed to load pending round on startup");
-                return;
-            }
+        let Some(pending) = wal.load_pending_round()? else {
+            return Ok(());
         };
 
         let current_block = self.state.current_block_number().await;
@@ -689,10 +695,7 @@ impl<S: SmtStore> RoundManager<S> {
                 block = pending.block_number,
                 "WAL: stale entry for already-committed block, clearing"
             );
-            if let Err(e) = wal.clear_pending_round() {
-                error!(err = %e, "WAL: failed to clear stale entry");
-            }
-            return;
+            return wal.clear_pending_round();
         }
 
         warn!(
@@ -718,30 +721,14 @@ impl<S: SmtStore> RoundManager<S> {
             .collect();
 
         let mut proposed_snap = self.smt.create_snapshot();
-        // We don't need a new consistency proof here; use the one stored in the WAL.
-        if let Err(e) = proposed_snap.insert_batch(&pairs, pending.reference_time, false) {
-            error!(block = pending.block_number, err = %e, "WAL recovery: insert_batch failed");
-            proposed_snap.discard();
-            return;
+        if self.current_root != pending.new_root {
+            proposed_snap.insert_batch(&pairs, pending.reference_time, false)?;
         }
-
-        let recovered_root = match proposed_snap.root_hash() {
-            Ok(r) => r,
-            Err(e) => {
-                error!(block = pending.block_number, err = %e, "WAL recovery: root_hash failed");
-                proposed_snap.discard();
-                return;
-            }
-        };
-
-        if recovered_root != pending.new_root {
-            warn!(
-                block    = pending.block_number,
-                expected = ?pending.new_root.map(hex::encode),
-                got      = ?recovered_root.map(hex::encode),
-                "WAL recovery: root hash mismatch after re-insertion"
-            );
-        }
+        anyhow::ensure!(
+            proposed_snap.root_hash()? == pending.new_root,
+            "WAL recovery: root mismatch for block {}",
+            pending.block_number
+        );
 
         // Reconstruct ProcessedRecord list from the WAL records.
         let inserted: Vec<ProcessedRecord> = pending
@@ -762,33 +749,36 @@ impl<S: SmtStore> RoundManager<S> {
 
         let spec_snap = proposed_snap.fork();
 
-        // WAL entry already exists from the previous run — no need to re-write.
-        if let Err(e) = self
-            .bft
+        self.inflight = Some(InFlightRound {
+            block_number: pending.block_number,
+            reference_time: pending.reference_time,
+            new_root: pending.new_root,
+            proposed_snap,
+            spec: SpecState::Collecting {
+                snap: spec_snap,
+                buffer: Vec::new(),
+            },
+            submitted_batch: Vec::new(), // original requests not re-available after crash
+            inserted,
+            dropped: 0,
+        });
+
+        // BFT may already have advanced past this round's reference time.
+        // Finish a certified round locally, without another submission.
+        if let Some(uc) = wal.load_pending_certificate()? {
+            return self.on_uc_result(Ok(uc)).await;
+        }
+        self.bft
             .commit_block(
                 pending.block_number,
-                pending.new_root, // use the stored root, not the recomputed one
+                pending.new_root,
                 pending.prev_root,
-                pending.zk_proof.clone(),
+                pending.zk_proof,
                 pending.reference_time,
                 pending.new_leaves,
                 pending.state_size,
             )
-            .await
-        {
-            error!(block = pending.block_number, err = %e, "WAL recovery: commit_block failed");
-            proposed_snap.discard();
-            spec_snap.discard();
-            // Clear the WAL so we don't loop on every startup.
-            if let Err(ce) = wal.clear_pending_round() {
-                error!(err = %ce, "WAL recovery: failed to clear WAL after commit_block failure");
-            }
-            for record in &pending.inserted {
-                self.state
-                    .resolve_state_id_hex(&hex::encode(&record.state_id));
-            }
-            return;
-        }
+            .await?;
 
         let bft = Arc::clone(&self.bft);
         let uc_tx = self.uc_tx.clone();
@@ -803,19 +793,7 @@ impl<S: SmtStore> RoundManager<S> {
             "WAL recovery: re-submitted to BFT Core, waiting for UC"
         );
 
-        self.inflight = Some(InFlightRound {
-            block_number: pending.block_number,
-            reference_time: pending.reference_time,
-            new_root: pending.new_root,
-            proposed_snap,
-            spec: SpecState::Collecting {
-                snap: spec_snap,
-                buffer: Vec::new(),
-            },
-            submitted_batch: Vec::new(), // original requests not re-available after crash
-            inserted,
-            dropped: 0,
-        });
+        Ok(())
     }
 
     async fn handle_new_request(&mut self, req: ValidatedRequest) {
@@ -1656,13 +1634,13 @@ impl<S: SmtStore> RoundManager<S> {
 
     // ── UC arrival ────────────────────────────────────────────────────────────
 
-    async fn on_uc_result(&mut self, uc_result: anyhow::Result<Vec<u8>>) {
+    async fn on_uc_result(&mut self, uc_result: anyhow::Result<Vec<u8>>) -> anyhow::Result<()> {
         self.publish_reference_time();
         let inf = match self.inflight.take() {
             Some(i) => i,
             None => {
                 warn!("UC arrived but no inflight round");
-                return;
+                return Ok(());
             }
         };
 
@@ -1689,22 +1667,12 @@ impl<S: SmtStore> RoundManager<S> {
 
         match uc_result {
             Ok(uc_cbor) => {
-                // Commit the proposed snapshot.
-                if let Err(e) = inf.proposed_snap.commit(&mut self.smt) {
-                    error!(block = inf.block_number, err = %e, "snapshot commit failed — requeuing");
-                    self.pending.extend(inf.submitted_batch);
-                    match inf.spec {
-                        SpecState::Collecting { snap, buffer } => {
-                            snap.discard();
-                            self.pending.extend(buffer);
-                        }
-                        SpecState::Prepared { snap, batch, .. } => {
-                            snap.discard();
-                            self.pending.extend(batch);
-                        }
-                    }
-                    return;
+                // The WAL already holds every inserted record. Save the certificate
+                // before advancing the tree so a failed final write is replayable.
+                if let Some(wal) = &self.wal {
+                    wal.write_pending_certificate(&uc_cbor)?;
                 }
+                inf.proposed_snap.commit(&mut self.smt)?;
                 self.current_root = inf.new_root;
                 self.leaf_count += inf.inserted.len() as u64;
 
@@ -1737,9 +1705,20 @@ impl<S: SmtStore> RoundManager<S> {
                     Vec::new()
                 };
 
-                // Generate proofs from committed store.
-                let finalized =
-                    self.generate_proofs(inf.inserted, inf.block_number, inf.reference_time);
+                let mut finalized: Vec<_> = inf
+                    .inserted
+                    .into_iter()
+                    .map(|record| FinalizedRecord {
+                        state_id_hex: record.state_id_hex,
+                        block_number: inf.block_number,
+                        reference_time: inf.reference_time,
+                        cert_data: record.cert_data,
+                        merkle_path_cbor: None,
+                    })
+                    .collect();
+                if let Err(e) = self.cache_proofs(&mut finalized) {
+                    warn!(block = inf.block_number, err = %e, "saving records without cached proofs");
+                }
 
                 let unique_count = finalized.len();
                 let dropped_count = inf.dropped;
@@ -1753,7 +1732,7 @@ impl<S: SmtStore> RoundManager<S> {
                     root_hash: inf.new_root,
                     uc_cbor,
                 };
-                self.state.finalize_round(block.clone(), finalized).await;
+                self.state.finalize_round(block.clone(), finalized).await?;
                 self.state.resolve_requests(&inf.submitted_batch);
                 for state_id_hex in &recovered_state_ids {
                     self.state.resolve_state_id_hex(state_id_hex);
@@ -1826,6 +1805,10 @@ impl<S: SmtStore> RoundManager<S> {
                 }
             }
             Err(e) => {
+                // A replay has no submitted requests to requeue. Preserve its WAL.
+                if inf.submitted_batch.is_empty() {
+                    return Err(e);
+                }
                 // Classify the failure: typed BFT Core rejection (CertRejection)
                 // vs generic transport error (connection dropped, sender closed).
                 // Treat generic transport errors like Transient — retry the batch.
@@ -1846,11 +1829,6 @@ impl<S: SmtStore> RoundManager<S> {
                         // DROP submitted_batch — its proof is inconsistent with
                         // the batch itself; replaying would fail the same way.
                         self.state.resolve_requests(&inf.submitted_batch);
-                        if inf.submitted_batch.is_empty() {
-                            for record in &inf.inserted {
-                                self.state.resolve_state_id_hex(&record.state_id_hex);
-                            }
-                        }
                         // Terminal: these states are no longer pending; waiters re-read now.
                         self.state.notify_waiters();
                         let dropped = inf.submitted_batch.len();
@@ -1879,11 +1857,6 @@ impl<S: SmtStore> RoundManager<S> {
                         );
                         inf.proposed_snap.discard();
                         self.state.resolve_requests(&inf.submitted_batch);
-                        if inf.submitted_batch.is_empty() {
-                            for record in &inf.inserted {
-                                self.state.resolve_state_id_hex(&record.state_id_hex);
-                            }
-                        }
                         match inf.spec {
                             SpecState::Collecting { snap, .. } => snap.discard(),
                             SpecState::Prepared { snap, .. } => snap.discard(),
@@ -1912,54 +1885,24 @@ impl<S: SmtStore> RoundManager<S> {
                 }
             }
         }
+        Ok(())
     }
 
-    // ── Proof generation ──────────────────────────────────────────────────────
-
-    fn generate_proofs(
-        &mut self,
-        processed: Vec<ProcessedRecord>,
-        block_number: u64,
-        reference_time: u64,
-    ) -> Vec<FinalizedRecord> {
-        // Decode state_ids → SmtKeys; track which indices are valid.
-        let mut valid: Vec<(usize, rsmt::SmtKey)> = Vec::with_capacity(processed.len());
-        let mut keys: Vec<rsmt::SmtKey> = Vec::with_capacity(processed.len());
-        for (i, r) in processed.iter().enumerate() {
-            match hex::decode(&r.state_id_hex) {
-                Ok(b) => {
-                    let key = state_id_to_smt_key(&b);
-                    keys.push(key);
-                    valid.push((i, key));
-                }
-                Err(e) => {
-                    warn!("invalid state_id_hex: {e}");
-                }
-            }
+    fn cache_proofs(&mut self, records: &mut [FinalizedRecord]) -> anyhow::Result<()> {
+        let keys = records
+            .iter()
+            .map(|r| hex::decode(&r.state_id_hex).map(|id| state_id_to_smt_key(&id)))
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(test)]
+        if self.fail_proof_read {
+            anyhow::bail!("injected proof read failure");
         }
-
-        // Single batch materialization for all proofs.
-        let proofs = match self.smt.get_inclusion_proofs_batch(&keys) {
-            Ok(ps) => ps,
-            Err(e) => {
-                warn!(block = block_number, err = %e, "get_inclusion_proofs_batch failed");
-                return Vec::new();
-            }
-        };
-
-        let mut out = Vec::with_capacity(processed.len());
-        let processed_vec: Vec<ProcessedRecord> = processed.into_iter().collect();
-        for (j, (orig_idx, _key)) in valid.into_iter().enumerate() {
-            let proof_bytes = proofs[j].to_bytes();
-            out.push(FinalizedRecord {
-                state_id_hex: processed_vec[orig_idx].state_id_hex.clone(),
-                block_number,
-                reference_time,
-                cert_data: processed_vec[orig_idx].cert_data.clone(),
-                merkle_path_cbor: Some(proof_bytes),
-            });
+        let proofs = self.smt.get_inclusion_proofs_batch(&keys)?;
+        anyhow::ensure!(proofs.len() == records.len(), "incomplete proof batch");
+        for (record, proof) in records.iter_mut().zip(proofs) {
+            record.merkle_path_cbor = Some(proof.to_bytes());
         }
-        out
+        Ok(())
     }
 }
 
@@ -2141,6 +2084,151 @@ mod tests {
         assert_eq!(inflight.submitted_batch.len(), 1);
         assert!(manager.pending.is_empty());
     }
+
+    struct FailFirstBlock(Arc<crate::storage_rocksdb::RocksDbStore>);
+
+    impl crate::storage::Store for FailFirstBlock {
+        fn persist_round(
+            &self,
+            block: &BlockInfo,
+            records: &[FinalizedRecord],
+            next: u64,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(block.block_number != 1, "injected persist_round failure");
+            self.0.persist_round(block, records, next)
+        }
+    }
+
+    async fn restart_after_failure(proof_read: bool) {
+        use crate::storage::{InclusionProofLookup, Store, ViewSelector};
+        use crate::storage_rocksdb::RocksDbStore;
+        use smt_store::DiskSmt;
+
+        // Snapshot workers own DB handles until their request channels close.
+        // Keep the last handle here so the lock is released synchronously.
+        async fn close_db(db: Arc<rocksdb::DB>) {
+            while Arc::strong_count(&db) > 1 {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let id = [0x11; 32];
+        let bft = Arc::new(BftCommitterStub::new());
+        let reference_time = bft.reference_time();
+        let (store, db) = RocksDbStore::open(path, 0).unwrap();
+        {
+            let wal = Arc::new(store);
+            let backend: Arc<dyn Store> = if proof_read {
+                wal.clone()
+            } else {
+                Arc::new(FailFirstBlock(wal.clone()))
+            };
+            let (tx, rx) = mpsc::channel(4);
+            let state = AggregatorState::new(tx, Some(backend));
+            let mut manager = RoundManager::new_with_disk_smt(
+                round_config(),
+                rx,
+                state.clone(),
+                bft.clone(),
+                DiskSmt::open(db.clone(), 0).unwrap(),
+            )
+            .with_wal(wal.clone());
+            let first = request_with_deadline(u64::MAX);
+            let mut second = request_with_deadline(u64::MAX);
+            second.state_id = vec![0x12; 32];
+            second.state_id_hex = hex::encode(&second.state_id);
+            if proof_read {
+                // A later round forces the uncached path to use a different root.
+                for (request, fail) in [(first, true), (second, false)] {
+                    manager.fail_proof_read = fail;
+                    manager.pending.push(request);
+                    manager.start_round().await;
+                    let result = manager.uc_rx.recv().await.unwrap();
+                    manager.on_uc_result(result).await.unwrap();
+                }
+                assert_eq!(state.current_block_number().await, 3);
+            } else {
+                // Even with a second request queued, the loop must stop at block 1.
+                manager.config.batch_limit = 1;
+                state.submit_request(first).await.unwrap();
+                state.submit_request(second).await.unwrap();
+                let shutdown = manager.shutdown_notify();
+                manager.run().await;
+                shutdown.notified().await;
+                assert_eq!(state.current_block_number().await, 1);
+                assert!(state.latest_finalized_block().await.is_none());
+                assert_eq!(state.proof_status_hint(&id), "pending");
+                assert_eq!(bft.reference_time(), reference_time + 1);
+                assert_eq!(wal.load_pending_round().unwrap().unwrap().block_number, 1);
+                assert!(wal.load_pending_certificate().unwrap().is_some());
+            }
+        }
+        close_db(db).await;
+
+        let (store, db) = RocksDbStore::open(path, 0).unwrap();
+        let recovered = store.recover().unwrap();
+        let disk = DiskSmt::open(db.clone(), 0).unwrap();
+        assert!(disk.root_hash().is_some());
+        assert_eq!(recovered.records.len(), if proof_read { 2 } else { 0 });
+        if proof_read {
+            assert!(recovered.records[0].1.merkle_path_cbor.is_none());
+        }
+        let store = Arc::new(store);
+        let (tx, rx) = mpsc::channel(4);
+        let state = AggregatorState::new(tx, Some(store.clone()));
+        state.apply_recovered(recovered).await;
+        let mut manager =
+            RoundManager::new_with_disk_smt(round_config(), rx, state.clone(), bft, disk)
+                .with_wal(store.clone());
+        manager.recover_pending_round().await.unwrap();
+        assert!(manager.inflight.is_none());
+        assert!(store.load_pending_certificate().unwrap().is_none());
+        let head = if proof_read { 2 } else { 1 };
+        let persisted = store.recover().unwrap();
+        assert_eq!(persisted.records.len(), head as usize);
+        assert_eq!(state.proof_status_hint(&id), "included");
+        assert_eq!(state.current_block_number().await, head + 1);
+        assert!(store.load_pending_round().unwrap().is_none());
+        assert!(manager.publish_current_certified_snapshot().await);
+        let InclusionProofLookup::Proof(proof) = state.get_inclusion_proof(&id).await.unwrap()
+        else {
+            panic!("missing certified proof");
+        };
+        assert_eq!(proof.block_number, head);
+        assert_eq!(proof.uc_cbor, persisted.blocks.last().unwrap().uc_cbor);
+        assert_eq!(proof.reference_time, Some(reference_time));
+        let path = rsmt::InclusionProof::from_bytes(&proof.merkle_path_cbor).unwrap();
+        let value = rsmt::leaf_value(&[0x44; 32], reference_time);
+        assert!(rsmt::verify_inclusion(
+            &path,
+            &manager.smt.root_hash().unwrap(),
+            &id,
+            &value
+        ));
+        state
+            .get_inclusion_proofs_batch(&[id], ViewSelector::Latest)
+            .await
+            .unwrap();
+        drop((manager, state, store));
+        close_db(db).await;
+    }
+
+    #[tokio::test]
+    async fn certified_record_survives_proof_read_failure() {
+        time::timeout(Duration::from_secs(15), restart_after_failure(true))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn certified_record_survives_persist_round_failure() {
+        time::timeout(Duration::from_secs(15), restart_after_failure(false))
+            .await
+            .unwrap();
+    }
+
     /// A persisted block as recovery sees it: the stub UC of `new_root` for block 1.
     async fn recovered_state(
         uc_cbor: Vec<u8>,
@@ -2156,7 +2244,8 @@ mod tests {
                 },
                 vec![],
             )
-            .await;
+            .await
+            .unwrap();
         let manager = RoundManager::new(
             round_config(),
             request_rx,

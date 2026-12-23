@@ -27,8 +27,9 @@ pub const CF_SMT_META: &str = "smt_meta";
 pub const CF_SMT_LEAVES: &str = "smt_leaves";
 
 const KEY_BLOCK_NUMBER: &[u8] = b"block_number";
-/// Single-key WAL entry: the pending in-flight round.
+/// The proposal and records precede submission. The certificate follows validation.
 const KEY_PENDING: &[u8] = b"pending";
+const KEY_PENDING_UC: &[u8] = b"pending_uc";
 
 // ─── RocksDbStore ─────────────────────────────────────────────────────────────
 
@@ -147,6 +148,7 @@ impl Store for RocksDbStore {
         // Clear the WAL entry atomically: after this write the round is committed
         // and the in-flight entry must no longer exist.
         batch.delete_cf(&cf_pending, KEY_PENDING);
+        batch.delete_cf(&cf_pending, KEY_PENDING_UC);
 
         self.db.write(batch)?;
         Ok(())
@@ -169,9 +171,23 @@ impl WalStore for RocksDbStore {
         }
     }
 
+    fn write_pending_certificate(&self, uc: &[u8]) -> anyhow::Result<()> {
+        let cf = cf(&self.db, CF_PENDING_ROUND)?;
+        self.db.put_cf(&cf, KEY_PENDING_UC, uc)?;
+        Ok(())
+    }
+
+    fn load_pending_certificate(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let cf = cf(&self.db, CF_PENDING_ROUND)?;
+        Ok(self.db.get_cf(&cf, KEY_PENDING_UC)?)
+    }
+
     fn clear_pending_round(&self) -> anyhow::Result<()> {
         let cf = cf(&self.db, CF_PENDING_ROUND)?;
-        self.db.delete_cf(&cf, KEY_PENDING)?;
+        let mut batch = WriteBatch::default();
+        batch.delete_cf(&cf, KEY_PENDING);
+        batch.delete_cf(&cf, KEY_PENDING_UC);
+        self.db.write(batch)?;
         Ok(())
     }
 }
@@ -243,7 +259,7 @@ fn decode_record(key: &[u8], val: &[u8]) -> anyhow::Result<(String, RecordInfo)>
                 expires_at,
                 witness,
             },
-            merkle_path_cbor: Some(merkle_path_cbor),
+            merkle_path_cbor: (!merkle_path_cbor.is_empty()).then_some(merkle_path_cbor),
         },
     ))
 }

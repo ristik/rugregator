@@ -86,6 +86,9 @@ pub struct PendingRound {
 pub trait WalStore: Send + Sync {
     fn write_pending_round(&self, round: &PendingRound) -> anyhow::Result<()>;
     fn load_pending_round(&self) -> anyhow::Result<Option<PendingRound>>;
+    /// Keep the validated certificate with the pending records until finalization.
+    fn write_pending_certificate(&self, uc: &[u8]) -> anyhow::Result<()>;
+    fn load_pending_certificate(&self) -> anyhow::Result<Option<Vec<u8>>>;
     fn clear_pending_round(&self) -> anyhow::Result<()>;
 }
 
@@ -109,7 +112,7 @@ pub struct RecordInfo {
     pub cert_data: CertDataFields,
     /// Pre-computed CBOR-encoded Merkle path.
     ///
-    /// Always `Some` for finalized records (generated at finalization time).
+    /// Absent if the cache could not be built at finalization.
     pub merkle_path_cbor: Option<Vec<u8>>,
 }
 
@@ -654,17 +657,20 @@ impl AggregatorState {
     }
 
     /// Persist (if configured) and update in-memory state for a finalized round.
-    pub async fn finalize_round(&self, block: BlockInfo, records: Vec<FinalizedRecord>) {
+    pub async fn finalize_round(
+        &self,
+        block: BlockInfo,
+        records: Vec<FinalizedRecord>,
+    ) -> anyhow::Result<()> {
         if let Some(store) = &self.store {
             let next = block.block_number + 1;
-            if let Err(e) = store.persist_round(&block, &records, next) {
-                tracing::error!(block = block.block_number, err = %e, "RocksDB persist_round failed");
-            }
+            store.persist_round(&block, &records, next)?;
         }
         self.finalize_records(records);
         self.finalize_block(block);
         let mut n = self.block_number.write().await;
         *n += 1;
+        Ok(())
     }
 
     // ── Lookups ───────────────────────────────────────────────────────────────
@@ -706,9 +712,23 @@ impl AggregatorState {
             None => return Ok(InclusionProofLookup::NotFound),
         };
 
-        let merkle_path_cbor = record.merkle_path_cbor.ok_or_else(|| {
-            anyhow::anyhow!("finalized record is missing its inclusion certificate")
-        })?;
+        let Some(merkle_path_cbor) = record.merkle_path_cbor else {
+            // The original path was unavailable. Rebuild under a pinned root and
+            // return that root's certificate with the original leaf reference time.
+            let id = state_id.try_into()?;
+            let mut proof = self
+                .read_inclusions(&[id], ViewSelector::Latest, BatchRead::default(), false)
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to rebuild inclusion proof: {e:?}"))?;
+            let item = proof.items.pop().expect("one verified inclusion");
+            return Ok(InclusionProofLookup::Proof(InclusionProofData {
+                block_number: proof.block_number,
+                reference_time: Some(item.reference_time),
+                cert_data: Some(item.cert_data),
+                merkle_path_cbor: item.merkle_path_cbor,
+                uc_cbor: proof.uc_cbor,
+            }));
+        };
 
         let block = self
             .blocks
@@ -1045,6 +1065,16 @@ impl AggregatorState {
         selector: ViewSelector,
         read: BatchRead,
     ) -> Result<BatchProofs, BatchProofError> {
+        self.read_inclusions(state_ids, selector, read, true).await
+    }
+
+    async fn read_inclusions(
+        &self,
+        state_ids: &[[u8; 32]],
+        selector: ViewSelector,
+        read: BatchRead,
+        require_unsharded: bool,
+    ) -> Result<BatchProofs, BatchProofError> {
         // Opt-in reads snapshot every hint before any view, record or proof read.
         let hints: Option<Vec<&'static str>> = read.hints_first.then(|| {
             state_ids
@@ -1077,7 +1107,7 @@ impl AggregatorState {
                 ViewSelector::Root(_) => BatchProofError::ViewNotRetained,
             });
         };
-        if !view.unsharded {
+        if require_unsharded && !view.unsharded {
             return Err(BatchProofError::UnsupportedConfiguration);
         }
         // Admission: concurrent batches first, then the proof-work budget shared
@@ -1234,7 +1264,7 @@ pub struct FinalizedRecord {
     pub cert_data: CertDataFields,
     /// Pre-computed Merkle path CBOR.
     ///
-    /// Always `Some` for finalized records (generated at finalization time).
+    /// Absent if the cache could not be built at finalization.
     pub merkle_path_cbor: Option<Vec<u8>>,
 }
 

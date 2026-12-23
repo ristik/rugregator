@@ -399,7 +399,8 @@ mod tests {
                     },
                     vec![],
                 )
-                .await;
+                .await
+                .unwrap();
         }
         (state, request_rx)
     }
