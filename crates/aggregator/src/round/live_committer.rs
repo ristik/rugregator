@@ -118,6 +118,8 @@ struct Shared {
     /// round pins and echoes as `InputRecord.timestamp`.
     reference_time: AtomicU64,
     reference_time_tx: watch::Sender<u64>,
+    /// Latest certificate admitted by the same intake that publishes the clock.
+    latest_certificate: Mutex<Option<Vec<u8>>>,
 }
 
 // ─── Parsed UC event ─────────────────────────────────────────────────────────
@@ -400,6 +402,7 @@ impl LiveBftCommitter {
             blk_receivers: Mutex::new(HashMap::new()),
             reference_time: AtomicU64::new(0),
             reference_time_tx,
+            latest_certificate: Mutex::new(None),
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -515,6 +518,13 @@ impl BftCommitter for LiveBftCommitter {
 
     fn subscribe_reference_time(&self) -> watch::Receiver<u64> {
         self.shared.reference_time_tx.subscribe()
+    }
+
+    async fn latest_certificate(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.wait_init().await;
+        let uc = self.shared.latest_certificate.lock().unwrap().clone();
+        anyhow::ensure!(uc.is_some(), "no accepted certificate for WAL recovery");
+        Ok(uc)
     }
 
     async fn wait_for_uc(&self, block_number: u64) -> anyhow::Result<Vec<u8>> {
@@ -1105,6 +1115,7 @@ impl UcSession {
                 prev_hash: ev.prev_hash.clone(),
                 timestamp: ev.timestamp,
             });
+            *self.shared.latest_certificate.lock().unwrap() = Some(ev.uc_cbor.clone());
             self.shared
                 .reference_time
                 .store(ev.timestamp, Ordering::Release);
@@ -2030,6 +2041,7 @@ mod tests {
             blk_receivers: Mutex::new(HashMap::new()),
             reference_time: AtomicU64::new(0),
             reference_time_tx,
+            latest_certificate: Mutex::new(None),
         });
         let session = UcSession::new(
             UcIntake::new(root, 7, vec![0x80]),
@@ -2098,6 +2110,10 @@ mod tests {
         assert_eq!(snapshot(&s, &shared).0, Some((51, 0, 1000)));
         assert_eq!(shared.reference_time.load(Ordering::Acquire), 1000);
         assert_eq!(s.last_uc_time, t);
+        assert_eq!(
+            *shared.latest_certificate.lock().unwrap(),
+            Some(parse_uc(&Spec::new(50, 100).frame()).unwrap().uc_cbor)
+        );
     }
 
     #[test]

@@ -467,6 +467,20 @@ pub(crate) fn unicity_certificate_state_root(value: &Value) -> Result<Option<[u8
     Ok(state_root)
 }
 
+/// Check the parent of a recovered proposal against the certified input record.
+pub(crate) fn unicity_certificate_extends(
+    value: &Value,
+    parent: Option<[u8; 32]>,
+) -> Result<bool, CborError> {
+    let uc = versioned_tagged_array(value, UNICITY_CERTIFICATE_TAG, 7, "UnicityCertificate")?;
+    let input = versioned_tagged_array(&uc[1], INPUT_RECORD_TAG, 10, "InputRecord")?;
+    Ok(match &input[3] {
+        Value::Null => parent.is_none(),
+        Value::Bytes(bytes) => bytes.as_slice() == parent.as_ref().map_or(&[][..], |p| &p[..]),
+        _ => false,
+    })
+}
+
 /// Return the timestamp in the certificate's input record. This is the
 /// reference time the newly certified leaves must have been built from.
 pub(crate) fn unicity_certificate_reference_time(value: &Value) -> Result<u64, CborError> {

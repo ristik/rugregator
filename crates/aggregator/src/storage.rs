@@ -596,6 +596,14 @@ impl AggregatorState {
         }
     }
 
+    pub(crate) fn has_record(&self, state_id_hex: &str) -> bool {
+        self.records.contains_key(state_id_hex)
+    }
+
+    pub(crate) fn record_count(&self) -> u64 {
+        self.records.len() as u64
+    }
+
     pub(crate) fn mark_pending_state_id(&self, state_id: &[u8]) {
         self.add_pending_state_id(&hex::encode(state_id));
     }

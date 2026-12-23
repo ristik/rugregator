@@ -22,8 +22,8 @@ use tracing::{debug, error, info, warn};
 use super::state::ProcessedRecord;
 use super::stub_uc::{self, StubUcParams};
 use crate::api::cbor::{
-    decode_cbor_value, unicity_certificate_reference_time, unicity_certificate_state_root,
-    CertDataFields,
+    decode_cbor_value, unicity_certificate_extends, unicity_certificate_reference_time,
+    unicity_certificate_state_root, CertDataFields,
 };
 use crate::config::{ConsistencyProofMode, RoundConfig};
 use crate::smt::state_id_to_smt_key;
@@ -107,6 +107,12 @@ pub trait BftCommitter: Send + Sync {
 
     /// Wait for the UnicityCertificate for `block_number`.
     async fn wait_for_uc(&self, block_number: u64) -> anyhow::Result<Vec<u8>>;
+
+    /// Latest accepted certificate for startup recovery. Local committers
+    /// without an independent certified head use the persisted local tree.
+    async fn latest_certificate(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
 
     /// The reference time a round starting now must pin: the seal timestamp of
     /// the certificate that ended the previous round, which is also what the
@@ -433,7 +439,7 @@ impl<S: SmtStore> RoundManager<S> {
             pending: Vec::new(),
             smt,
             current_root,
-            leaf_count: 0,
+            leaf_count: state.record_count(),
             state,
             bft,
             reference_time_rx,
@@ -674,14 +680,10 @@ impl<S: SmtStore> RoundManager<S> {
 
     // ── WAL recovery ──────────────────────────────────────────────────────────
 
-    /// If a WAL entry exists from a previous crashed run, replay the round.
-    ///
-    /// Recovery strategy:
-    /// - Re-insert the same batch into the SMT (idempotent if already committed).
-    /// - Reuse the saved certificate, or resubmit if none was received yet.
-    /// - The normal `on_uc_result` path then commits and clears the WAL.
+    /// Finish a certified proposal at its original time. Otherwise rebuild
+    /// the requests on the certified tree through normal round admission.
     async fn recover_pending_round(&mut self) -> anyhow::Result<()> {
-        let Some(wal) = &self.wal else {
+        let Some(wal) = self.wal.clone() else {
             return Ok(());
         };
         let Some(pending) = wal.load_pending_round()? else {
@@ -689,14 +691,58 @@ impl<S: SmtStore> RoundManager<S> {
         };
 
         let current_block = self.state.current_block_number().await;
-        if pending.block_number < current_block {
-            // Round was already committed (block number advanced past it).
-            warn!(
-                block = pending.block_number,
-                "WAL: stale entry for already-committed block, clearing"
-            );
-            return wal.clear_pending_round();
-        }
+        anyhow::ensure!(
+            pending.block_number <= current_block,
+            "WAL block {} is ahead of local block {current_block}",
+            pending.block_number
+        );
+        let uc = if let Some(saved) = wal.load_pending_certificate()? {
+            saved
+        } else {
+            // Live partition rounds can skip on repeats. The WAL block number
+            // is local, so compare certified roots, not the two counters.
+            let latest = self.bft.latest_certificate().await?;
+            let (root, extends_parent) = match &latest {
+                Some(bytes) => {
+                    let uc = decode_cbor_value(bytes)?;
+                    (
+                        unicity_certificate_state_root(&uc)?,
+                        unicity_certificate_extends(&uc, pending.prev_root)?,
+                    )
+                }
+                None => (self.current_root, false),
+            };
+            if current_block == pending.block_number
+                && root == pending.new_root
+                && root != pending.prev_root
+            {
+                let bytes = latest
+                    .ok_or_else(|| anyhow::anyhow!("WAL tree advanced without a certificate"))?;
+                anyhow::ensure!(
+                    extends_parent,
+                    "certificate for WAL block {current_block} names a different parent"
+                );
+                bytes
+            } else {
+                anyhow::ensure!(
+                    root == self.current_root,
+                    "WAL block {}: certified root {:?} differs from local tree {:?}; synchronize the tree before resuming",
+                    pending.block_number, root.map(hex::encode), self.current_root.map(hex::encode)
+                );
+                anyhow::ensure!(
+                    current_block > pending.block_number || root == pending.prev_root,
+                    "WAL block {current_block} does not extend the certified tree"
+                );
+                return self.requeue_proposal(pending, wal.as_ref()).await;
+            }
+        };
+        anyhow::ensure!(
+            current_block == pending.block_number
+                && (self.current_root == pending.prev_root
+                    || self.current_root == pending.new_root),
+            "certified WAL block {} conflicts with the local tree at block {current_block}",
+            pending.block_number
+        );
 
         warn!(
             block = pending.block_number,
@@ -763,36 +809,43 @@ impl<S: SmtStore> RoundManager<S> {
             dropped: 0,
         });
 
-        // BFT may already have advanced past this round's reference time.
-        // Finish a certified round locally, without another submission.
-        if let Some(uc) = wal.load_pending_certificate()? {
-            return self.on_uc_result(Ok(uc)).await;
+        self.on_uc_result(Ok(uc)).await
+    }
+
+    async fn requeue_proposal(
+        &mut self,
+        pending: PendingRound,
+        wal: &dyn WalStore,
+    ) -> anyhow::Result<()> {
+        // An overtaken proposal may already have some records in the
+        // local certified history. Requeue only outstanding commitments.
+        for r in pending.inserted {
+            let state_id_hex = hex::encode(&r.state_id);
+            if self.state.has_record(&state_id_hex) {
+                continue;
+            }
+            self.state.mark_pending_state_id(&r.state_id);
+            self.pending.push(ValidatedRequest {
+                state_id: r.state_id,
+                state_id_hex,
+                predicate_cbor: r.predicate_cbor,
+                source_state_hash: r.source_state_hash,
+                transaction_hash: r.transaction_hash,
+                expires_at: r.expires_at,
+                effective_timeout: r.effective_timeout,
+                witness: r.witness,
+                // The key was used only during validation, before WAL insertion.
+                public_key: Vec::new(),
+            });
         }
-        self.bft
-            .commit_block(
-                pending.block_number,
-                pending.new_root,
-                pending.prev_root,
-                pending.zk_proof,
-                pending.reference_time,
-                pending.new_leaves,
-                pending.state_size,
-            )
-            .await?;
-
-        let bft = Arc::clone(&self.bft);
-        let uc_tx = self.uc_tx.clone();
-        let block_number = pending.block_number;
-        tokio::spawn(async move {
-            let result = bft.wait_for_uc(block_number).await;
-            let _ = uc_tx.send(result).await;
-        });
-
-        info!(
-            block = pending.block_number,
-            "WAL recovery: re-submitted to BFT Core, waiting for UC"
-        );
-
+        self.publish_reference_time();
+        self.sweep_queued_expired();
+        if self.pending.is_empty() {
+            return wal.clear_pending_round();
+        }
+        // The normal pre-submission WAL write replaces the old entry.
+        // Keep it through any interruption while rebuilding or proving.
+        self.start_round().await;
         Ok(())
     }
 
@@ -2099,18 +2152,252 @@ mod tests {
         }
     }
 
+    // Snapshot workers own DB handles until their request channels close.
+    // Keep the last handle here so the lock is released synchronously.
+    async fn close_db(db: Arc<rocksdb::DB>) {
+        while Arc::strong_count(&db) > 1 {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    // Expose an independently advancing root, with the same strict timestamp
+    // check as the live committer. Only the transport is replaced by the stub.
+    struct StrictRoot {
+        inner: BftCommitterStub,
+        head: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl BftCommitter for StrictRoot {
+        async fn latest_certificate(&self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(Some(self.head.clone()))
+        }
+        fn reference_time(&self) -> u64 {
+            self.inner.reference_time()
+        }
+        fn subscribe_reference_time(&self) -> watch::Receiver<u64> {
+            self.inner.subscribe_reference_time()
+        }
+        async fn commit_block(
+            &self,
+            n: u64,
+            root: Option<[u8; 32]>,
+            prev: Option<[u8; 32]>,
+            proof: Option<Vec<u8>>,
+            at: u64,
+            size: u64,
+            total: u64,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(at == self.reference_time(), "refused old reference time");
+            self.inner
+                .commit_block(n, root, prev, proof, at, size, total)
+                .await
+        }
+        async fn wait_for_uc(&self, n: u64) -> anyhow::Result<Vec<u8>> {
+            self.inner.wait_for_uc(n).await
+        }
+    }
+
+    fn stub_at(at: u64) -> BftCommitterStub {
+        let inner = BftCommitterStub::new();
+        inner
+            .reference_time
+            .store(at, std::sync::atomic::Ordering::Release);
+        inner.reference_time_tx.send_replace(at);
+        inner
+    }
+
+    fn root_at(at: u64, root: Option<[u8; 32]>, input: u64) -> StrictRoot {
+        let inner = stub_at(at);
+        let head = stub_uc::generate(&StubUcParams {
+            partition_id: stub_uc::DEFAULT_PARTITION_ID,
+            block_number: 7,
+            reference_time: input,
+            seal_timestamp: at,
+            prev_root: None,
+            new_root: root.as_ref(),
+            prev_seal_hash: None,
+        })
+        .cbor;
+        StrictRoot { inner, head }
+    }
+
+    async fn open_manager(
+        dir: &tempfile::TempDir,
+        bft: Arc<dyn BftCommitter>,
+    ) -> (
+        RoundManager<smt_store::DiskSmt>,
+        Arc<crate::storage_rocksdb::RocksDbStore>,
+        Arc<rocksdb::DB>,
+    ) {
+        use crate::storage_rocksdb::RocksDbStore;
+        let (store, db) = RocksDbStore::open(dir.path().to_str().unwrap(), 0).unwrap();
+        let wal = Arc::new(store);
+        let (tx, rx) = mpsc::channel(4);
+        let state = AggregatorState::new(tx, Some(wal.clone()));
+        state.apply_recovered(wal.recover().unwrap()).await;
+        let manager = RoundManager::new_with_disk_smt(
+            round_config(),
+            rx,
+            state,
+            bft,
+            smt_store::DiskSmt::open(db.clone(), 0).unwrap(),
+        )
+        .with_wal(wal.clone());
+        (manager, wal, db)
+    }
+
+    async fn restart_while_waiting(strict: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = 1_755_000_000;
+        for restart in 0..=3 {
+            let at = initial + restart;
+            let bft: Arc<dyn BftCommitter> = if strict {
+                Arc::new(root_at(at, None, initial - 1))
+            } else {
+                Arc::new(stub_at(at))
+            };
+            let (mut manager, wal, db) = open_manager(&dir, bft).await;
+            if restart == 0 {
+                manager.pending.push(request_with_deadline(initial + 10));
+                let mut expiring = request_with_deadline(initial + 1);
+                expiring.state_id = vec![0x12; 32];
+                expiring.state_id_hex = hex::encode(&expiring.state_id);
+                manager.pending.push(expiring);
+                manager.start_round().await;
+            } else {
+                manager.recover_pending_round().await.unwrap();
+            }
+            let pending = wal.load_pending_round().unwrap().unwrap();
+            assert_eq!(pending.reference_time, at);
+            assert_eq!(pending.inserted.len(), if restart == 0 { 2 } else { 1 });
+            assert_eq!(pending.inserted[0].effective_timeout, initial + 10);
+            assert!(wal.load_pending_certificate().unwrap().is_none());
+            if restart == 3 {
+                let uc = manager.uc_rx.recv().await.unwrap();
+                manager.on_uc_result(uc).await.unwrap();
+                assert!(wal.load_pending_round().unwrap().is_none());
+                let record = wal.recover().unwrap().records.remove(0).1;
+                assert_eq!(record.reference_time, at);
+                let proof =
+                    rsmt::InclusionProof::from_bytes(&record.merkle_path_cbor.unwrap()).unwrap();
+                assert!(rsmt::verify_inclusion(
+                    &proof,
+                    &pending.new_root.unwrap(),
+                    &[0x11; 32],
+                    &rsmt::leaf_value(&[0x44; 32], at)
+                ));
+                assert_eq!(manager.state.proof_status_hint(&[0x11; 32]), "included");
+            }
+            // Before the last restart the manager never consumes the UC.
+            drop((manager, wal));
+            close_db(db).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_waiting_three_times_with_stub() {
+        time::timeout(Duration::from_secs(15), restart_while_waiting(false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_waiting_three_times_with_strict_root() {
+        time::timeout(Duration::from_secs(15), restart_while_waiting(true))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_waiting_reconciles_the_certified_head() {
+        time::timeout(Duration::from_secs(15), async {
+            let dir = tempfile::tempdir().unwrap();
+            let at = 1_755_000_000;
+            let (mut m, wal, db) = open_manager(&dir, Arc::new(root_at(at, None, at - 1))).await;
+            m.pending.push(request_with_deadline(at + 1));
+            m.start_round().await;
+            let proposal = wal.load_pending_round().unwrap().unwrap();
+            drop((m, wal));
+            close_db(db).await;
+
+            // With no matching local tree or with a contradictory time, stop
+            // without discarding the only copy of the proposed records.
+            for (root, input) in [(Some([0x99; 32]), at), (proposal.new_root, at + 1)] {
+                let bft = Arc::new(root_at(at + 2, root, input));
+                let (mut m, wal, db) = open_manager(&dir, bft).await;
+                assert!(m.recover_pending_round().await.is_err());
+                assert_eq!(
+                    wal.load_pending_round().unwrap().unwrap().new_root,
+                    proposal.new_root
+                );
+                assert!(wal.recover().unwrap().records.is_empty());
+                drop((m, wal));
+                close_db(db).await;
+            }
+
+            // Already certified before expiry. Do not propose it again at the
+            // newer seal time, even though its local certificate was never saved.
+            let bft = Arc::new(root_at(at + 2, proposal.new_root, at));
+            let (mut m, wal, db) = open_manager(&dir, bft.clone()).await;
+            m.recover_pending_round().await.unwrap();
+            assert!(wal.load_pending_round().unwrap().is_none());
+            assert_eq!(wal.recover().unwrap().blocks[0].uc_cbor, bft.head);
+            assert_eq!(bft.reference_time(), at + 2);
+            drop((m, wal));
+            close_db(db).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_waiting_requeues_an_overtaken_proposal_on_the_synced_tree() {
+        time::timeout(Duration::from_secs(15), async {
+            let dir = tempfile::tempdir().unwrap();
+            let at = 1_755_000_000;
+            let (mut m, wal, db) = open_manager(&dir, Arc::new(root_at(at, None, at - 1))).await;
+            m.pending.push(request_with_deadline(at + 10));
+            m.start_round().await;
+            let proposal = wal.load_pending_round().unwrap().unwrap();
+            drop((m, wal));
+            close_db(db).await;
+
+            // Model a local store caught up to a different committed block 1.
+            let (mut m, wal, db) = open_manager(&dir, Arc::new(root_at(at, None, at - 1))).await;
+            let mut other = request_with_deadline(at + 10);
+            other.state_id = vec![0x22; 32];
+            other.state_id_hex = hex::encode(&other.state_id);
+            m.pending.push(other);
+            m.start_round().await;
+            let result = m.uc_rx.recv().await.unwrap();
+            m.on_uc_result(result).await.unwrap();
+            let synced = m.current_root;
+            wal.write_pending_round(&proposal).unwrap();
+            drop((m, wal));
+            close_db(db).await;
+
+            let (mut m, wal, db) = open_manager(&dir, Arc::new(root_at(at + 1, synced, at))).await;
+            m.recover_pending_round().await.unwrap();
+            let replacement = wal.load_pending_round().unwrap().unwrap();
+            assert_eq!(replacement.block_number, 2);
+            assert_eq!(replacement.prev_root, synced);
+            assert_eq!(replacement.state_size, 2);
+            let result = m.uc_rx.recv().await.unwrap();
+            m.on_uc_result(result).await.unwrap();
+            assert_eq!(wal.recover().unwrap().records.len(), 2);
+            assert!(wal.load_pending_round().unwrap().is_none());
+            drop((m, wal));
+            close_db(db).await;
+        })
+        .await
+        .unwrap();
+    }
+
     async fn restart_after_failure(proof_read: bool) {
         use crate::storage::{InclusionProofLookup, Store, ViewSelector};
         use crate::storage_rocksdb::RocksDbStore;
         use smt_store::DiskSmt;
-
-        // Snapshot workers own DB handles until their request channels close.
-        // Keep the last handle here so the lock is released synchronously.
-        async fn close_db(db: Arc<rocksdb::DB>) {
-            while Arc::strong_count(&db) > 1 {
-                time::sleep(Duration::from_millis(1)).await;
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
