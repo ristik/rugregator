@@ -2310,7 +2310,10 @@ mod tests {
             first.next_round = 3;
             first.status = status;
             let resend = session.handle_uc(&root, &first.frame(), now).unwrap();
-            assert_eq!(decode_core(&resend).input_record.previous_hash, Some(vec![0; 32]));
+            assert_eq!(
+                decode_core(&resend).input_record.previous_hash,
+                Some(vec![0; 32])
+            );
         }
     }
 
