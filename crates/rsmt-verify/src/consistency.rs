@@ -94,12 +94,8 @@ fn region_well_formed(region: &[u8; 32], depth: usize) -> bool {
 
 /// Verify a consistency proof using the given hasher.
 ///
-/// `batch` **must** already be sorted by plain key order (RSMT v6a:
-/// `rsmt_sort_key(k) = k`, i.e. ordinary unsigned lexicographic byte order)
-/// — this is the responsibility of the proof producer.
-/// [`decode_aggregator_envelope_v1`] preserves the sort order encoded by the
-/// prover, and `batch_insert_with_proof` returns leaves in sorted order, so
-/// callers that use these functions satisfy the precondition automatically.
+/// The declared keys must be strictly increasing in unsigned lexicographic
+/// byte order. The decoder preserves wire order and the verifier checks it.
 pub fn verify_consistency_with<H: SmtHasher>(
     proof: &ConsistencyProof,
     old_root: Option<[u8; 32]>,
@@ -109,6 +105,9 @@ pub fn verify_consistency_with<H: SmtHasher>(
 ) -> bool {
     if batch.is_empty() {
         return old_root == new_root && proof.is_empty();
+    }
+    if batch.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return false;
     }
 
     let mut stack: Vec<(Option<[u8; 32]>, Option<[u8; 32]>, Advice)> = Vec::new();
@@ -456,6 +455,23 @@ mod tests {
         let mut k = [0u8; 32];
         k[0] = byte;
         k
+    }
+
+    #[test]
+    fn declared_keys_must_be_strictly_increasing() {
+        let proof = vec![ProofOp::L, ProofOp::L, ProofOp::N(0)];
+        let low = (make_key(0), vec![1]);
+        let high = (make_key(0x80), vec![2]);
+        let hash = |(key, tx): &(SmtKey, Vec<u8>)| {
+            crate::Sha256Hasher::hash_leaf(key, &crate::leaf_value(tx, TEST_REFERENCE_TIME))
+        };
+        let root = crate::Sha256Hasher::hash_node(&hash(&low), &hash(&high), 0, &[0; 32]);
+        let verify = |batch: &[(SmtKey, Vec<u8>)]| {
+            verify_consistency(&proof, None, Some(root), batch, TEST_REFERENCE_TIME)
+        };
+        assert!(verify(&[low.clone(), high.clone()]));
+        assert!(!verify(&[high, low.clone()]));
+        assert!(!verify(&[low.clone(), low]));
     }
 
     // Build a minimal envelope manually: 1 leaf, 1 L opcode.

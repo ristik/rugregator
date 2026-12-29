@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::materializer::CF_SMT_NODES;
 use super::store::{DiskSmt, CF_SMT_META};
-use crate::traits::SmtStore;
+use crate::traits::{SmtStore, SmtStoreSnapshot};
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -46,6 +46,33 @@ fn batch(n: u8) -> Vec<(SmtKey, Vec<u8>)> {
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn memory_and_disk_declare_the_first_transaction_and_encode_empty_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskSmt::open(open_test_db(&dir), 10_000).unwrap();
+    let mut disk = disk.create_snapshot();
+    let mut memory = crate::MemSmt::new().create_snapshot();
+    let key = make_key(3);
+    let requests = vec![(key, vec![1; 32]), (key, vec![2; 32])];
+    let tau = 123;
+    let result = memory.insert_batch(&requests, tau, true).unwrap();
+    assert_eq!(result, disk.insert_batch(&requests, tau, true).unwrap());
+    assert_eq!(result.0, [true, false]);
+    let (declared, proof) = rsmt::decode_aggregator_envelope_v1(&result.1.unwrap()).unwrap();
+    assert_eq!(declared, requests[..1]);
+    let root = memory.root_hash().unwrap();
+    assert_eq!(root, disk.root_hash().unwrap());
+    assert!(rsmt::verify_consistency(&proof, None, root, &declared, tau));
+
+    for batch in [&[][..], &requests[..]] {
+        let result = memory.insert_batch(batch, tau, true).unwrap();
+        assert_eq!(result, disk.insert_batch(batch, tau, true).unwrap());
+        assert_eq!(result.0, vec![false; batch.len()]);
+        assert_eq!(result.1, Some(vec![0; 4]));
+        assert_eq!(disk.insert_batch(batch, tau, false).unwrap().1, None);
+    }
+}
 
 #[test]
 fn root_hash_equivalence_single_batch() {

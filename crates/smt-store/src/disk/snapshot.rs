@@ -204,7 +204,8 @@ impl crate::traits::SmtStoreSnapshot for DiskSmtSnapshot {
         }
 
         if unique_pending.is_empty() {
-            return Ok((flags, None));
+            let proof = with_proof.then(|| encode_aggregator_envelope_v1(&[], &Vec::new()));
+            return Ok((flags, proof));
         }
 
         let parent = self.parent_overlay.as_deref();

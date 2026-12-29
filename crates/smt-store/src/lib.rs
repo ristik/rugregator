@@ -35,8 +35,12 @@ pub fn declared_batch(
     inserted: &[(SmtKey, Vec<u8>)],
     declared: &[(SmtKey, Vec<u8>)],
 ) -> Vec<(SmtKey, Vec<u8>)> {
-    let by_key: std::collections::HashMap<SmtKey, &Vec<u8>> =
-        declared.iter().map(|(k, v)| (*k, v)).collect();
+    // Insertion accepts the first occurrence of a key. Declare that same
+    // transaction even when a later request for the key has a different hash.
+    let mut by_key = std::collections::HashMap::with_capacity(declared.len());
+    for (key, value) in declared {
+        by_key.entry(*key).or_insert(value);
+    }
     inserted
         .iter()
         .map(|(k, stored)| {

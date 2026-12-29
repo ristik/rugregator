@@ -177,7 +177,7 @@ const PROTO_HS: &str = "/ab/handshake/0.0.1";
 /// Data for a cert request, sans round/epoch (filled in at transmission time).
 struct CertReqData {
     new_hash: Vec<u8>,
-    /// Aggregator's actual previous SMT root (34-byte imprint).
+    /// Aggregator's actual previous SMT root.
     prev_hash: Vec<u8>,
     zk_proof: Option<Vec<u8>>,
     block_size: u64,
@@ -478,7 +478,9 @@ impl BftCommitter for LiveBftCommitter {
             );
         }
 
-        let new_hash = new_root.map(|r| r.to_vec()).unwrap_or_default();
+        // A certification of an empty tree carries the zero digest. Keep
+        // absence for the initial previous hash and the handshake.
+        let new_hash = new_root.unwrap_or_default().to_vec();
         let prev_hash = prev_root.map(|r| r.to_vec()).unwrap_or_default();
 
         // Register the block → UC receiver BEFORE queuing the Submit command so
@@ -1153,13 +1155,7 @@ impl UcSession {
                 let new_round = ev.next_round;
                 p.round_used = new_round;
                 let lu = self.last_uc.as_ref().unwrap();
-                let prev_hash_ir = if self.fake_state_transitions {
-                    lu.prev_hash.clone()
-                } else if p.prev_hash.iter().all(|&b| b == 0) {
-                    None
-                } else {
-                    Some(p.prev_hash.clone())
-                };
+                let prev_hash_ir = previous_hash(&p.prev_hash, lu, self.fake_state_transitions);
                 match make_cert_cbor(
                     p,
                     new_round,
@@ -1251,13 +1247,7 @@ impl UcSession {
                 p.round_used = new_round;
 
                 let lu = self.last_uc.as_ref().unwrap();
-                let prev_hash_ir = if self.fake_state_transitions {
-                    lu.prev_hash.clone()
-                } else if p.prev_hash.iter().all(|&b| b == 0) {
-                    None
-                } else {
-                    Some(p.prev_hash.clone())
-                };
+                let prev_hash_ir = previous_hash(&p.prev_hash, lu, self.fake_state_transitions);
 
                 match make_cert_cbor(
                     p,
@@ -1298,6 +1288,19 @@ impl UcSession {
 }
 
 // ─── Network loop ─────────────────────────────────────────────────────────────
+
+/// The empty tree can have an absent genesis hash or a certified zero digest.
+/// When the roots agree, preserve the certificate's exact representation.
+fn previous_hash(local: &[u8], last: &LastUc, fake: bool) -> Option<Vec<u8>> {
+    let empty = |hash: &[u8]| hash.is_empty() || hash == [0; 32];
+    if fake || (empty(local) && empty(last.prev_hash.as_deref().unwrap_or_default())) {
+        last.prev_hash.clone()
+    } else if empty(local) {
+        None
+    } else {
+        Some(local.to_vec())
+    }
+}
 
 /// Build, sign and return the CBOR for a cert request using the given round/epoch/prev_hash.
 /// Build a signed cert request CBOR.
@@ -1550,14 +1553,7 @@ async fn network_loop(
 
                         let round = lu.next_round;
 
-                        // Check whether our SMT root matches what BFT Core certified.
-                        // An all-zeros SMT root (empty tree) is semantically nil —
-                        // BFT Core genesis UC has prev_hash = None.
-                        let smt_prev = if data.prev_hash.iter().all(|&b| b == 0) {
-                            None
-                        } else {
-                            Some(data.prev_hash.clone())
-                        };
+                        let smt_prev = previous_hash(&data.prev_hash, lu, false);
                         if smt_prev != lu.prev_hash {
                             let smt_hex = hex::encode(&data.prev_hash);
                             let uc_hex = lu.prev_hash.as_ref()
@@ -1576,10 +1572,6 @@ async fn network_loop(
                             }
                         }
 
-                        // In real mode, PreviousHash = aggregator's actual previous
-                        // SMT root — it MUST form a continuous chain with BFT Core.
-                        // In fake mode, PreviousHash = luc.InputRecord.Hash (whatever
-                        // BFT Core last certified), allowing divergent state.
                         let prev_hash_ir = if fake_state_transitions {
                             lu.prev_hash.clone()
                         } else {
@@ -2295,6 +2287,34 @@ mod tests {
             assert_eq!(snapshot(&s, &shared), before, "root round {root_round}");
         }
         assert_eq!(s.intake.last.as_ref().unwrap().block_hash, vec![150; 32]);
+    }
+
+    #[test]
+    fn certified_empty_root_is_preserved_in_retries() {
+        for status in [0, 2] {
+            let (mut session, root, _) = session();
+            let now = Instant::now();
+            let mut first = Spec::new(1, 100);
+            first.prev = None;
+            first.hash = Some([0; 32]);
+            first.block = first.hash;
+            session.handle_uc(&root, &first.frame(), now);
+            let last = session.last_uc.as_ref().unwrap();
+            assert_eq!(previous_hash(&[], last, false), Some(vec![0; 32]));
+            assert_eq!(previous_hash(&[0; 32], last, false), Some(vec![0; 32]));
+            assert_eq!(previous_hash(&[1; 32], last, false), Some(vec![1; 32]));
+            let (mut pending, _rx) = pending(2, 1000);
+            pending.prev_hash.clear();
+            session.pending = Some(pending);
+            first.root_round += 1;
+            first.next_round = 3;
+            first.status = status;
+            let resend = session.handle_uc(&root, &first.frame(), now).unwrap();
+            assert_eq!(
+                decode_core(&resend).input_record.previous_hash,
+                Some(vec![0; 32])
+            );
+        }
     }
 
     #[test]
