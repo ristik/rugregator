@@ -56,7 +56,13 @@ fn insert_round(
         .collect();
     let envelope = encode_aggregator_envelope_v1(&declared, &proof);
     let (decoded, ops) = decode_aggregator_envelope_v1(&envelope).unwrap();
-    assert!(verify_consistency(&ops, previous, tree.root_hash(), &decoded, reference_time));
+    assert!(verify_consistency(
+        &ops,
+        previous,
+        tree.root_hash(),
+        &decoded,
+        reference_time
+    ));
     envelope
 }
 
@@ -123,7 +129,11 @@ fn scenario_two_leaves() -> Fixture {
     // bit 0, the MSB of byte 0, under RSMT v6a's big-endian bit order).
     let k0 = mk_key(0x00, 0x01);
     let k1 = mk_key(0x80, 0x02);
-    fixture("two_leaves_into_empty", vec![], vec![(k0, b"v0".to_vec()), (k1, b"v1".to_vec())])
+    fixture(
+        "two_leaves_into_empty",
+        vec![],
+        vec![(k0, b"v0".to_vec()), (k1, b"v1".to_vec())],
+    )
 }
 
 fn scenario_insert_into_existing() -> Fixture {
@@ -147,7 +157,11 @@ fn scenario_edge_split_ol() -> Fixture {
     // of a junction created this round.
     let old = mk_key(0x00, 0x01);
     let new_key = mk_key(0x03, 0x02); // diverges from `old` at bit 6
-    fixture("edge_split_emits_ol", vec![(old, b"old".to_vec())], vec![(new_key, b"new".to_vec())])
+    fixture(
+        "edge_split_emits_ol",
+        vec![(old, b"old".to_vec())],
+        vec![(new_key, b"new".to_vec())],
+    )
 }
 
 fn scenario_deep_split_o() -> Fixture {
@@ -161,7 +175,11 @@ fn scenario_deep_split_o() -> Fixture {
     key_b[0] = 0b0000_1000; // bits 0..3 = 0000, bit 4 = 1
     let mut key_c = [0u8; 32];
     key_c[0] = 0b0010_0000; // bits 0..1 = 00, bit 2 = 1: diverges before depth 4
-    fixture("deep_split_emits_o", vec![(key_a, b"a".to_vec()), (key_b, b"b".to_vec())], vec![(key_c, b"c".to_vec())])
+    fixture(
+        "deep_split_emits_o",
+        vec![(key_a, b"a".to_vec()), (key_b, b"b".to_vec())],
+        vec![(key_c, b"c".to_vec())],
+    )
 }
 
 fn scenario_large_batch() -> Fixture {
@@ -200,7 +218,10 @@ fn seeded_shard() -> Fixture {
 }
 
 fn json_batch(batch: &Batch) -> String {
-    let pairs: Vec<_> = batch.iter().map(|(k, v)| format!("[\"{}\", \"{}\"]", hex(k), hex(v))).collect();
+    let pairs: Vec<_> = batch
+        .iter()
+        .map(|(k, v)| format!("[\"{}\", \"{}\"]", hex(k), hex(v)))
+        .collect();
     format!("[{}]", pairs.join(", "))
 }
 
@@ -214,10 +235,26 @@ fn fixtures_json() -> String {
         scenario_edge_split_ol(),
         scenario_deep_split_o(),
         scenario_large_batch(),
-        fixture("empty_batch_populated_tree", vec![(key, vec![1; 32])], vec![]),
-        fixture("first_transaction_wins", vec![], vec![(key, vec![1; 32]), (key, vec![2; 32])]),
-        fixture("already_present", vec![(key, vec![1; 32])], vec![(key, vec![2; 32])]),
-        fixture("last_bit_split", vec![(key, vec![1; 32])], vec![(mk_key(0xa5, 1), vec![2; 32])]),
+        fixture(
+            "empty_batch_populated_tree",
+            vec![(key, vec![1; 32])],
+            vec![],
+        ),
+        fixture(
+            "first_transaction_wins",
+            vec![],
+            vec![(key, vec![1; 32]), (key, vec![2; 32])],
+        ),
+        fixture(
+            "already_present",
+            vec![(key, vec![1; 32])],
+            vec![(key, vec![2; 32])],
+        ),
+        fixture(
+            "last_bit_split",
+            vec![(key, vec![1; 32])],
+            vec![(mk_key(0xa5, 1), vec![2; 32])],
+        ),
         seeded_shard(),
     ];
 
@@ -225,12 +262,18 @@ fn fixtures_json() -> String {
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!("  \"reference_time\": {},\n", REFERENCE_TIME));
-    s.push_str(&format!("  \"seed_reference_time\": {},\n", SEED_REFERENCE_TIME));
+    s.push_str(&format!(
+        "  \"seed_reference_time\": {},\n",
+        SEED_REFERENCE_TIME
+    ));
     s.push_str("  \"fixtures\": [\n");
     for (i, f) in fixtures.iter().enumerate() {
         s.push_str("    {\n");
         s.push_str(&format!("      \"name\": \"{}\",\n", f.name));
-        s.push_str(&format!("      \"seed_batch\": {},\n", json_batch(&f.seed_batch)));
+        s.push_str(&format!(
+            "      \"seed_batch\": {},\n",
+            json_batch(&f.seed_batch)
+        ));
         s.push_str(&format!("      \"batch\": {},\n", json_batch(&f.batch)));
         s.push_str(&format!("      \"prev_root\": \"{}\",\n", f.prev_root));
         s.push_str(&format!("      \"new_root\": \"{}\",\n", f.new_root));
