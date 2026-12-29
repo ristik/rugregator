@@ -465,7 +465,7 @@ mod tests {
         let hash = |(key, tx): &(SmtKey, Vec<u8>)| {
             crate::Sha256Hasher::hash_leaf(key, &crate::leaf_value(tx, TEST_REFERENCE_TIME))
         };
-        let root = crate::Sha256Hasher::hash_node(hash(&low), hash(&high), 0, &[0; 32]);
+        let root = crate::Sha256Hasher::hash_node(&hash(&low), &hash(&high), 0, &[0; 32]);
         let verify = |batch: &[(SmtKey, Vec<u8>)]| {
             verify_consistency(&proof, None, Some(root), batch, TEST_REFERENCE_TIME)
         };
